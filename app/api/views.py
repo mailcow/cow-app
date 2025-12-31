@@ -8,7 +8,7 @@ from flask import Response, Blueprint, request, jsonify, session
 from app import httputils
 from app.api.models import User, Account, Settings
 from app.auth.utils import login_smtp, update_user_account, create_imap_account, create_gmail_account, create_microsoft_account, delete_account
-from app.api.utils import create_sieve_script
+from app.api.utils import create_sieve_script, send_email_via_smtp
 from app.api.validation.validate import CowValidate
 from flask_jwt_extended import jwt_required, get_jwt_identity, get_current_user
 from flask_restful import Resource
@@ -16,6 +16,7 @@ from flask_restful import Resource
 import os
 import requests
 import traceback
+import logging
 
 REFRESH_REQUIRED_TYPES = ["email-filters", "email-vacation", "email-forward"]
 
@@ -344,6 +345,113 @@ class SettingApi(Resource, CowValidate):
     @jwt_required
     def delete(self):
         pass
+
+class SmtpApi(Resource):
+
+    name = "smtp"
+
+    @jwt_required
+    def post(self):
+        if not request.is_json:
+            resp = jsonify({'status': False, "content": "Missing JSON in request"})
+            resp.status_code = 400
+            return resp
+
+        body = request.get_json()
+        account = session.get('account', False)
+
+        if not account:
+            resp = jsonify({'status': False, 'code': 'SMTP-100', 'content': 'Could not verify authorization credentials'})
+            resp.status_code = 401
+            return resp
+
+        # Get email parameters
+        from_email = body.get('from', '')
+        to_emails = body.get('to', [])
+        subject = body.get('subject', '')
+        body_text = body.get('body', '')
+        html_body = body.get('html_body', None)
+        cc_emails = body.get('cc', None)
+        bcc_emails = body.get('bcc', None)
+        reply_to = body.get('reply_to', None)
+        attachments = body.get('attachments', None)
+
+        # Validate required fields
+        if not from_email or not to_emails or not subject or not body_text:
+            resp = jsonify({'status': False, 'code': 'SMTP-101', 'content': 'Missing required fields: from, to, subject, body'})
+            resp.status_code = 400
+            return resp
+
+        # Ensure to_emails is a list
+        if isinstance(to_emails, str):
+            to_emails = [to_emails]
+
+        # Get account credentials
+        username = account.get('username', from_email)
+        account_obj = Account.query.filter_by(id=account['id']).first()
+        
+        if not account_obj:
+            resp = jsonify({'status': False, 'code': 'SMTP-102', 'content': 'Account not found'})
+            resp.status_code = 404
+            return resp
+
+        # Get password from request body or session
+        password = body.get('password', None)
+        if not password:
+            password = session.get('main_user', {}).get('password', None)
+        
+        # If password not provided, return error
+        if not password:
+            resp = jsonify({'status': False, 'code': 'SMTP-103', 'content': 'Password required for SMTP authentication. Provide password in request body or ensure session is active.'})
+            resp.status_code = 400
+            return resp
+
+        # Optional SMTP server settings
+        smtp_host = body.get('smtp_host', None)
+        smtp_port = body.get('smtp_port', None)
+
+        # Send email
+        success, error_code, error_message = send_email_via_smtp(
+            from_email=from_email,
+            to_emails=to_emails,
+            subject=subject,
+            body=body_text,
+            html_body=html_body,
+            cc_emails=cc_emails,
+            bcc_emails=bcc_emails,
+            reply_to=reply_to,
+            attachments=attachments,
+            smtp_host=smtp_host,
+            smtp_port=smtp_port,
+            username=username,
+            password=password
+        )
+
+        if success:
+            resp = jsonify({
+                'status': True,
+                'code': 'SMTP-200',
+                'content': error_message,
+                'from': from_email,
+                'to': to_emails
+            })
+            resp.status_code = 200
+            return resp
+        else:
+            error_codes = {
+                -1: 'SMTP-201',  # Authentication error
+                -2: 'SMTP-202',  # Recipients refused
+                -3: 'SMTP-203',  # Sender refused
+                -4: 'SMTP-204',  # SMTP error
+                -5: 'SMTP-205'   # Unexpected error
+            }
+            resp = jsonify({
+                'status': False,
+                'code': error_codes.get(error_code, 'SMTP-206'),
+                'content': error_message
+            })
+            resp.status_code = 400
+            return resp
 
 class DovecotWebhookApi(Resource):
 

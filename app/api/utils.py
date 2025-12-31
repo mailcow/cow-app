@@ -1,6 +1,7 @@
 from app import app, db, jwt
 from app.api.models import User, Account, Settings
 from app.sieve_templates.template import Template
+from app.logger import logger
 from flask import render_template
 from flask import session
 from sievelib.managesieve import Client
@@ -255,3 +256,127 @@ def create_sieve_script():
     client.putscript("cowui", script)
     client.setactive("cowui")
     client.logout()
+
+def send_email_via_smtp(from_email, to_emails, subject, body, html_body=None, cc_emails=None, bcc_emails=None, reply_to=None, attachments=None, smtp_host=None, smtp_port=None, username=None, password=None):
+    """
+    Send email via SMTP
+    
+    Args:
+        from_email: Sender email address
+        to_emails: List of recipient email addresses
+        subject: Email subject
+        body: Plain text email body
+        html_body: Optional HTML email body
+        cc_emails: Optional list of CC email addresses
+        bcc_emails: Optional list of BCC email addresses
+        reply_to: Optional reply-to email address
+        attachments: Optional list of attachment dicts with filename, content (base64), content_type
+        smtp_host: SMTP host (defaults to config)
+        smtp_port: SMTP port (defaults to config)
+        username: SMTP username (defaults to from_email)
+        password: SMTP password
+    
+    Returns:
+        tuple: (success: bool, error_code: int, error_message: str)
+    """
+    import smtplib
+    from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.base import MIMEBase
+    from email import encoders
+    import base64
+
+    smtp_host = smtp_host or app.config['SMTP_HOST']
+    username = username or from_email
+
+    try:
+        # Create message
+        msg = MIMEMultipart('alternative')
+        msg['From'] = from_email
+        msg['To'] = ', '.join(to_emails) if isinstance(to_emails, list) else to_emails
+        msg['Subject'] = subject
+
+        if reply_to:
+            msg['Reply-To'] = reply_to
+
+        if cc_emails:
+            msg['Cc'] = ', '.join(cc_emails) if isinstance(cc_emails, list) else cc_emails
+
+        # Add body
+        if html_body:
+            part1 = MIMEText(body, 'plain')
+            part2 = MIMEText(html_body, 'html')
+            msg.attach(part1)
+            msg.attach(part2)
+        else:
+            msg.attach(MIMEText(body, 'plain'))
+
+        # Add attachments
+        if attachments:
+            for attachment in attachments:
+                if isinstance(attachment, dict):
+                    filename = attachment.get('filename', 'attachment')
+                    content = attachment.get('content', '')
+                    content_type = attachment.get('content_type', 'application/octet-stream')
+                    
+                    try:
+                        file_data = base64.b64decode(content)
+                        part = MIMEBase(*content_type.split('/', 1))
+                        part.set_payload(file_data)
+                        encoders.encode_base64(part)
+                        part.add_header(
+                            'Content-Disposition',
+                            f'attachment; filename= {filename}'
+                        )
+                        msg.attach(part)
+                    except Exception as e:
+                        logger.error(f"Failed to attach base64 file: {str(e)}")
+                        continue
+
+        # Connect to SMTP server (reusing pattern from login_smtp)
+        if app.config['SMTP_SEC_CONN']:
+            smtp_port = smtp_port or app.config['SMTPS_PORT']
+            server = smtplib.SMTP_SSL(smtp_host, smtp_port)
+        else:
+            smtp_port = smtp_port or app.config['SMTP_PORT']
+            server = smtplib.SMTP(smtp_host, smtp_port)
+
+        # Authenticate and send
+        if password:
+            server.login(username, password)
+
+        # Combine all recipients
+        recipients = []
+        if isinstance(to_emails, list):
+            recipients.extend(to_emails)
+        else:
+            recipients.append(to_emails)
+
+        if cc_emails:
+            if isinstance(cc_emails, list):
+                recipients.extend(cc_emails)
+            else:
+                recipients.append(cc_emails)
+
+        if bcc_emails:
+            if isinstance(bcc_emails, list):
+                recipients.extend(bcc_emails)
+            else:
+                recipients.append(bcc_emails)
+
+        server.sendmail(from_email, recipients, msg.as_string())
+        server.quit()
+
+        return True, 0, "Email sent successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        return False, -1, f"SMTP authentication failed: {str(e)}"
+    except smtplib.SMTPRecipientsRefused as e:
+        return False, -2, f"SMTP recipients refused: {str(e)}"
+    except smtplib.SMTPSenderRefused as e:
+        return False, -3, f"SMTP sender refused: {str(e)}"
+    except (smtplib.SMTPHeloError, smtplib.SMTPNotSupportedError, smtplib.SMTPException) as e:
+        return False, -4, f"SMTP error: {str(e)}"
+    except Exception as e:
+        traceback.print_exc()
+        return False, -5, f"Unexpected error: {str(e)}"
